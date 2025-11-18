@@ -32,7 +32,7 @@ def TC_on_wikipedia(use_kaggle, use_colab, top_word_path, cv_type='C_V'):
     random_number = np.random.randint(100000)
     
     if use_kaggle:
-        wiki_dir = '/kaggle/input/wikipedia/wikipedia_bd/'
+        wiki_dir = '/kaggle/working/wikipedia/wikipedia_bd/'
     elif use_colab:
         wiki_dir = '../wikipedia/wikipedia_bd/'
     else:

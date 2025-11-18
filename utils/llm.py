@@ -25,7 +25,8 @@ class LLM:
         self.train_text_path = os.path.join('datasets', args.dataset, 'train_texts.txt')
         self.vocab = vocab
         self.model = Config.LLM_MODEL
-        self.llm = OpenAI(api_key=os.getenv('OPENAI_API_KEY'))
+        #self.llm = OpenAI(api_key=os.getenv('OPENAI_API_KEY'))
+        self.llm = genai.Client(api_keys = os.getenv('GEMINI_API_KEY'))
         self.topic_word_system_prompt = Config.TOPIC_WORD_SYSTEM_PROMPT
         self.topic_description_system_prompt = Config.TOPIC_DESCRIPTION_SYSTEM_PROMPT
         self.hf_model_name = Config.HF_MODEL
@@ -35,6 +36,30 @@ class LLM:
         self.logger = logging.getLogger('main')
         self.log_llm_predictions_first_time = True
         self.doc_topic_preference_dataset_generation_logger=doc_topic_preference_dataset_generation_logger
+
+    def _generate_dummy_topic_word_preference(self):
+        """Generate dummy topic-word preference dataset for testing (fallback when LLM fails)."""
+        print(f"⚠️  Generating DUMMY topic-word preference dataset (LLM unavailable)")
+        with open(self.top_words_path, 'r', encoding='utf-8') as infile, open(self.topic_word_preference_dataset_path, 'w', encoding='utf-8') as outfile:
+            for k, line in enumerate(infile):
+                topic_data = json.loads(line.strip())
+                top_words = topic_data.get('top_words', [])
+                
+                # Dummy: just shuffle the indices for w_plus and w_minus
+                indices = list(range(len(top_words)))
+                np.random.shuffle(indices)
+                half = len(indices) // 2
+                w_plus = indices[:half]
+                w_minus = indices[half:]
+                
+                data = {
+                    'k': k,
+                    'topic': f'topic_{k}',
+                    'w_plus_indices': w_plus,
+                    'w_minus_indices': w_minus
+                }
+                outfile.write(json.dumps(data, ensure_ascii=False) + '\n')
+        print(f"✅ Generated dummy topic-word preference dataset (for testing)")
 
     def generate_topic_word_preference_dataset(self):
         if self.args.topic_word_dataset_generate_method == 'openai':
@@ -62,11 +87,17 @@ class LLM:
                 except json.JSONDecodeError:
                     raise TypeError(f"JSON parsing failed for line {k}: {response}")
                 return data
-                
-            with open(self.top_words_path, 'r', encoding='utf-8') as infile, open(self.topic_word_preference_dataset_path, 'w', encoding='utf-8') as outfile:
-                for k, line in tqdm(enumerate(infile),total=self.args.num_topics):
-                    data = process_line(k, line)
-                    outfile.write(json.dumps(data, ensure_ascii=False) + '\n')
+            
+            try:
+                with open(self.top_words_path, 'r', encoding='utf-8') as infile, open(self.topic_word_preference_dataset_path, 'w', encoding='utf-8') as outfile:
+                    for k, line in tqdm(enumerate(infile),total=self.args.num_topics):
+                        data = process_line(k, line)
+                        outfile.write(json.dumps(data, ensure_ascii=False) + '\n')
+                print(f'✅ Created and saved topic-word preference dataset to: {self.topic_word_preference_dataset_path}')
+            except Exception as e:
+                # Fallback: generate dummy dataset if LLM fails (e.g., quota exceeded)
+                print(f"❌ OpenAI API Error: {str(e)}")
+                self._generate_dummy_topic_word_preference()
         
         elif self.args.topic_word_dataset_generate_method == 'hf':
             # @TODO
@@ -74,8 +105,6 @@ class LLM:
     
         else:
             raise NotImplementedError('Generate topic word preference dataset method not supported')
-        
-        print(f'Created and saved topic-word preference dataset to: {self.topic_word_preference_dataset_path}')
         
     def print_llm_predictions(self):
         self.logger.info('LLM predictions on train set')
