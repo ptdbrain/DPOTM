@@ -3,6 +3,8 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from .ECR import ECR
+from models.TSCTM.TopicDistQuant import TopicDistQuant
+from models.TSCTM.TSC import TSC
 
 
 class ECRTM(nn.Module):
@@ -13,7 +15,11 @@ class ECRTM(nn.Module):
     '''
     def __init__(self, vocab_size, num_topics=50, en_units=200, dropout=0., 
                  pretrained_WE=None, train_WE=False, embed_size=200, beta_temp=0.2, 
-                 weight_loss_ECR=100.0, sinkhorn_alpha=20.0, sinkhorn_max_iter=1000):
+                 weight_loss_ECR=100.0, sinkhorn_alpha=20.0, sinkhorn_max_iter=1000,
+                 theta_contrast_temperature=0.5, theta_contrast_weight=1.0,
+                 theta_quant_commitment=0.1,
+                 theta_contrast_top_k=2,
+                 theta_contrast_min_shared=1):
         super().__init__()
 
         self.num_topics = num_topics
@@ -53,6 +59,18 @@ class ECRTM(nn.Module):
         self.topic_embeddings = nn.Parameter(F.normalize(self.topic_embeddings))
 
         self.ECR = ECR(weight_loss_ECR, sinkhorn_alpha, sinkhorn_max_iter)
+        self.theta_contrast_weight = float(theta_contrast_weight)
+        self.theta_contrast_active = False
+        self.theta_contrast_top_k = int(theta_contrast_top_k)
+        self.theta_contrast_min_shared = int(theta_contrast_min_shared)
+        self.theta_contrast_doc_topics = None
+        self.theta_quant = TopicDistQuant(
+            num_topics, num_topics, commitment_cost=theta_quant_commitment
+        )
+        self.theta_contrast = TSC(
+            temperature=theta_contrast_temperature,
+            weight_contrast=self.theta_contrast_weight,
+        )
 
     def get_beta(self):
         dist = self.pairwise_euclidean_distance(self.topic_embeddings, self.word_embeddings)
@@ -112,6 +130,40 @@ class ECRTM(nn.Module):
         cost = torch.sum(x ** 2, axis=1, keepdim=True) + torch.sum(y ** 2, dim=1) - 2 * torch.matmul(x, y.t())
         return cost
 
+    def set_theta_contrast_active(self, active=True):
+        self.theta_contrast_active = bool(active)
+
+    def set_theta_contrast_doc_topics(self, doc_top_topics):
+        if doc_top_topics is None:
+            self.theta_contrast_doc_topics = None
+            return
+        normalized = []
+        for topics in doc_top_topics:
+            topic_ids = [int(t) for t in topics[: self.theta_contrast_top_k]]
+            normalized.append(set(topic_ids))
+        self.theta_contrast_doc_topics = normalized
+
+    def _build_positive_mask_from_doc_id(self, doc_id, device):
+        if self.theta_contrast_doc_topics is None:
+            return None
+        if doc_id is None:
+            return None
+        doc_id = torch.as_tensor(doc_id, device=device, dtype=torch.long).view(-1)
+        batch_size = int(doc_id.shape[0])
+        pos_mask = torch.zeros((batch_size, batch_size), device=device, dtype=torch.float32)
+
+        for i in range(batch_size):
+            topics_i = self.theta_contrast_doc_topics[int(doc_id[i].item())]
+            for j in range(batch_size):
+                if i == j:
+                    pos_mask[i, j] = 1.0
+                    continue
+                topics_j = self.theta_contrast_doc_topics[int(doc_id[j].item())]
+                if len(topics_i & topics_j) >= self.theta_contrast_min_shared:
+                    pos_mask[i, j] = 1.0
+
+        return pos_mask
+
     def forward(self, input):
         bow = input["data"]
         theta, loss_KL = self.encode(input['data'])
@@ -125,10 +177,29 @@ class ECRTM(nn.Module):
         loss_ECR = self.get_loss_ECR()
         loss = loss_TM + loss_ECR
 
+        if self.theta_contrast_active and self.theta_contrast_weight > 0:
+            quant_rst = self.theta_quant(theta)
+            theta_features = F.normalize(theta, dim=1).unsqueeze(1)
+            positive_mask = self._build_positive_mask_from_doc_id(
+                input.get("doc_id") if isinstance(input, dict) else None,
+                device=theta.device,
+            )
+            loss_theta_contrast = self.theta_contrast(
+                theta_features,
+                quant_idx=quant_rst["encoding_indices"],
+                positive_mask=positive_mask,
+            )
+            loss_theta_quant = quant_rst["loss"]
+            loss = loss + loss_theta_quant + loss_theta_contrast
+
         rst_dict = {
             'loss': loss,
             'loss_TM': loss_TM,
             'loss_ECR': loss_ECR
         }
+
+        if self.theta_contrast_active and self.theta_contrast_weight > 0:
+            rst_dict["loss_theta_quant"] = loss_theta_quant
+            rst_dict["loss_theta_contrast"] = loss_theta_contrast
 
         return rst_dict

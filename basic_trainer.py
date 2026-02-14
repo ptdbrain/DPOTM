@@ -19,7 +19,7 @@ class BasicTrainer:
                  enable_dpo=False, dpo_start_epoch=200, dpo_weight=1.0,
                  dpo_alpha=1.0, dpo_topic_filter="cv_below_avg",
                  dpo_llm_model="gpt-4o", dpo_only_preferences=False,
-                 dpo_run_dir=None, dpo_dataset=None, start_epoch=0):
+                 dpo_run_dir=None, dpo_dataset=None, dpo_doc_pair_max_pairs=0, start_epoch=0):
         self.model = model
         self.epochs = epochs
         self.learning_rate = learning_rate
@@ -42,6 +42,7 @@ class BasicTrainer:
         self.dpo_only_preferences = dpo_only_preferences
         self.dpo_run_dir = dpo_run_dir
         self.dpo_dataset = dpo_dataset
+        self.dpo_doc_pair_max_pairs = int(dpo_doc_pair_max_pairs)
         self.start_epoch = start_epoch
 
         self._dpo_ready = False
@@ -225,6 +226,24 @@ class BasicTrainer:
 
             top_words_15 = _load_top_words_txt(top15_path)
             beta_ref_logits = np.load(beta_ref_path)
+            doc_topic_top_k = int(getattr(self.model, "theta_contrast_top_k", 2))
+            doc_topic_field = f"top{doc_topic_top_k}_topics"
+            if doc_topic_top_k == 2:
+                doc_top_path = os.path.join(self.dpo_run_dir, "doc_top2_topics.jsonl")
+            else:
+                doc_top_path = os.path.join(self.dpo_run_dir, f"doc_top{doc_topic_top_k}_topics.jsonl")
+            doc_top_topics = None
+            if os.path.isfile(doc_top_path):
+                from dpo.jsonl_io import read_jsonl
+
+                doc_top_items = read_jsonl(doc_top_path)
+                doc_top_topics = [
+                    [
+                        int(t)
+                        for t in x.get(doc_topic_field, x.get("top2_topics", x.get("top_topics", [])))
+                    ]
+                    for x in doc_top_items
+                ]
         else:
             # Save snapshot
             snapshot_path = os.path.join(self.dpo_run_dir, f"dpo_snapshot_epoch_{epoch}.pth")
@@ -270,18 +289,26 @@ class BasicTrainer:
                 "scores": {},
                 "descriptions": {},
                 "preferences": prefs,
+                "doc_top_topics": doc_top_topics,
             }
         else:
             from dpo.preference_builder import build_preference_pipeline
             plm_model = getattr(dataset_handler, "plm_model", "all-mpnet-base-v2")
+            doc_topic_top_k = int(getattr(self.model, "theta_contrast_top_k", 2))
+            doc_topic_min_shared = int(getattr(self.model, "theta_contrast_min_shared", 1))
             pipeline = build_preference_pipeline(
                 run_dir=self.dpo_run_dir,
                 vocab=vocab,
                 plm_model=plm_model,
                 llm_model=self.dpo_llm_model,
                 device=self.device,
+                train_texts=getattr(dataset_handler, "train_texts", None),
+                train_doc_embeddings=getattr(dataset_handler, "train_contextual_embed", None),
+                max_doc_pairs=self.dpo_doc_pair_max_pairs,
                 resume=True,
                 only_preferences=False,
+                doc_topic_top_k=doc_topic_top_k,
+                doc_topic_min_shared=doc_topic_min_shared,
             )
 
         # Topic filter
@@ -311,7 +338,12 @@ class BasicTrainer:
 
         self._dpo_prefs = filtered_prefs
         self._beta_ref_logits = torch.from_numpy(beta_ref_logits).to(self.device)
+        if hasattr(self.model, "set_theta_contrast_doc_topics"):
+            self.model.set_theta_contrast_doc_topics(pipeline.get("doc_top_topics"))
         self._dpo_ready = True
+        if hasattr(self.model, "set_theta_contrast_active"):
+            self.model.set_theta_contrast_active(True)
+            self.logger.info("Theta contrastive loss activated after DPO preference setup.")
 
         # Save selected topics
         topics_path = os.path.join(self.dpo_run_dir, "dpo_selected_topics.jsonl")

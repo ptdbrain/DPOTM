@@ -1,11 +1,17 @@
 import json
 import os
+from itertools import combinations, islice
 from typing import Dict, List
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
 from tqdm import tqdm
 
+from dpo.doc_topic_pairing import (
+    build_topic_sentences,
+    label_document_pairs,
+    select_top_k_topics,
+)
 from dpo.jsonl_io import read_jsonl, write_jsonl
 from dpo.llm_client import LLMClient
 
@@ -134,6 +140,105 @@ def _embed_vocab(vocab: List[str], model_name: str, device: str, cache_path: str
     return emb
 
 
+def _embed_texts(texts: List[str], model_name: str, device: str):
+    model = SentenceTransformer(model_name, device=device)
+    emb = model.encode(texts, show_progress_bar=True)
+    return np.asarray(emb, dtype=np.float32)
+
+
+def _to_numpy_embeddings(arr):
+    if arr is None:
+        return None
+    if isinstance(arr, np.ndarray):
+        return np.asarray(arr, dtype=np.float32)
+    # Handles torch tensors without importing torch.
+    if hasattr(arr, "detach") and hasattr(arr, "cpu") and hasattr(arr, "numpy"):
+        return np.asarray(arr.detach().cpu().numpy(), dtype=np.float32)
+    return np.asarray(arr, dtype=np.float32)
+
+
+def _build_doc_topic_artifacts(
+    run_dir: str,
+    descriptions: Dict[int, str],
+    top_words_15: List[List[str]],
+    plm_model: str,
+    device: str,
+    train_texts=None,
+    train_doc_embeddings=None,
+    resume: bool = True,
+    max_doc_pairs: int = 0,
+    top_k: int = 2,
+    min_shared_topics: int = 1,
+):
+    topic_sentences_path = os.path.join(run_dir, "topic_sentences.jsonl")
+    topic_top_k = max(1, int(top_k))
+    topic_field = f"top{topic_top_k}_topics"
+    if topic_top_k == 2:
+        doc_top_path = os.path.join(run_dir, "doc_top2_topics.jsonl")
+    else:
+        doc_top_path = os.path.join(run_dir, f"doc_top{topic_top_k}_topics.jsonl")
+    doc_pair_labels_path = os.path.join(run_dir, "doc_pair_labels.jsonl")
+
+    if resume and os.path.isfile(topic_sentences_path):
+        sentence_items = read_jsonl(topic_sentences_path)
+        topic_sentences = [str(x.get("topic_sentence", "")) for x in sentence_items]
+    else:
+        topic_sentences = build_topic_sentences(descriptions, top_words_15)
+        write_jsonl(
+            topic_sentences_path,
+            [{"k": k, "topic_sentence": s} for k, s in enumerate(topic_sentences)],
+        )
+
+    doc_top_topics = None
+    pair_labels = None
+    if train_doc_embeddings is None and train_texts is None:
+        return topic_sentences, doc_top_topics, pair_labels
+
+    if resume and os.path.isfile(doc_top_path):
+        doc_top_items = read_jsonl(doc_top_path)
+        doc_top_topics = [
+            [
+                int(t)
+                for t in x.get(topic_field, x.get("top2_topics", x.get("top_topics", [])))
+            ]
+            for x in doc_top_items
+        ]
+    else:
+        doc_embeddings = _to_numpy_embeddings(train_doc_embeddings)
+        if doc_embeddings is None:
+            doc_embeddings = _embed_texts(train_texts, plm_model, device)
+        topic_sentence_emb = _embed_texts(topic_sentences, plm_model, device)
+        if doc_embeddings.shape[1] != topic_sentence_emb.shape[1]:
+            # Cached document embeddings can come from a different encoder than plm_model.
+            # Re-embed from raw texts when available to keep dimensions aligned.
+            if train_texts is not None:
+                doc_embeddings = _embed_texts(train_texts, plm_model, device)
+            if doc_embeddings.shape[1] != topic_sentence_emb.shape[1]:
+                print(
+                    "[WARN] Skipping doc-topic artifacts due to embedding dimension mismatch: "
+                    f"doc={doc_embeddings.shape[1]}, topic={topic_sentence_emb.shape[1]}"
+                )
+                return topic_sentences, None, None
+        top_topics = select_top_k_topics(doc_embeddings, topic_sentence_emb, top_k=topic_top_k)
+        doc_top_topics = [[int(t) for t in row] for row in top_topics.tolist()]
+        write_jsonl(
+            doc_top_path,
+            [{"doc_id": i, topic_field: t} for i, t in enumerate(doc_top_topics)],
+        )
+
+    if max_doc_pairs and int(max_doc_pairs) > 0 and doc_top_topics is not None:
+        if resume and os.path.isfile(doc_pair_labels_path):
+            pair_labels = read_jsonl(doc_pair_labels_path)
+        else:
+            pair_iter = islice(combinations(range(len(doc_top_topics)), 2), int(max_doc_pairs))
+            pair_labels = label_document_pairs(
+                doc_top_topics, pair_iter, min_shared=int(min_shared_topics)
+            )
+            write_jsonl(doc_pair_labels_path, pair_labels)
+
+    return topic_sentences, doc_top_topics, pair_labels
+
+
 def _select_extra_words(
     vocab: List[str],
     vocab_emb: np.ndarray,
@@ -241,8 +346,13 @@ def build_preference_pipeline(
     plm_model: str,
     llm_model: str,
     device: str,
+    train_texts=None,
+    train_doc_embeddings=None,
+    max_doc_pairs: int = 0,
     resume: bool = True,
     only_preferences: bool = False,
+    doc_topic_top_k: int = 2,
+    doc_topic_min_shared: int = 1,
 ):
     if only_preferences:
         raise RuntimeError("only_preferences should be handled in trainer; not in preference_builder.")
@@ -277,6 +387,20 @@ def build_preference_pipeline(
         write_jsonl(desc_path, [{"k": k, "main_meaning": v} for k, v in descriptions.items()])
     else:
         raise RuntimeError("Missing topic_descriptions.jsonl while only_preferences is set.")
+
+    topic_sentences, doc_top_topics, doc_pair_labels = _build_doc_topic_artifacts(
+        run_dir=run_dir,
+        descriptions=descriptions,
+        top_words_15=top_words_15,
+        plm_model=plm_model,
+        device=device,
+        train_texts=train_texts,
+        train_doc_embeddings=train_doc_embeddings,
+        resume=resume,
+        max_doc_pairs=max_doc_pairs,
+        top_k=doc_topic_top_k,
+        min_shared_topics=doc_topic_min_shared,
+    )
 
     # Save top words jsonl for 10/15/20/25
     _save_top_words_jsonl(os.path.join(run_dir, "top_words_10.jsonl"), top_words_10, word_to_idx, scores, descriptions)
@@ -333,4 +457,9 @@ def build_preference_pipeline(
         "scores": scores,
         "descriptions": descriptions,
         "preferences": prefs,
+        "topic_sentences": topic_sentences,
+        "doc_top_topics": doc_top_topics,
+        # Backward compatibility for existing consumers.
+        "doc_top2_topics": doc_top_topics,
+        "doc_pair_labels": doc_pair_labels,
     }

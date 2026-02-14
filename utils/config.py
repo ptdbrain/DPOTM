@@ -35,6 +35,15 @@ def add_model_argument(parser):
                         default=False, help='Enable use_pretrainWE mode')
     parser.add_argument('--train_WE', action='store_true',
                         default=False, help='Enable train_WE mode')
+    parser.add_argument('--ecrtm_theta_temperature', type=float, default=0.5)
+    parser.add_argument('--ecrtm_theta_contrast_weight', type=float, default=1.0)
+    parser.add_argument('--ecrtm_theta_commitment_cost', type=float, default=0.1)
+    parser.add_argument('--ecrtm_theta_contrast_top_k', type=int, default=2)
+    parser.add_argument('--ecrtm_theta_contrast_min_shared', type=int, default=1)
+    parser.add_argument('--tsctm_en_units', type=int, default=200)
+    parser.add_argument('--tsctm_temperature', type=float, default=0.5)
+    parser.add_argument('--tsctm_weight_contrast', type=float, default=1.0)
+    parser.add_argument('--tsctm_commitment_cost', type=float, default=0.1)
 
 def add_wete_argument(parser):
     parser.add_argument('--glove', type=str, default='glove.6B.100d.txt', help='embedding model name')
@@ -79,6 +88,12 @@ def add_training_argument(parser):
                         help='resume DPO from snapshot using existing preferences in --dpo_run_dir')
     parser.add_argument('--dpo_run_dir', type=str, default='',
                         help='override run dir for DPO artifacts (topic_scores, preferences, beta_ref_logits)')
+    parser.add_argument(
+        '--dpo_doc_pair_max_pairs',
+        type=int,
+        default=0,
+        help='max number of document pairs to label using top-2 shared-topic rule (0 = skip)',
+    )
 
 def add_eval_argument(parser):
     parser.add_argument('--tune_SVM', action='store_true', default=False)

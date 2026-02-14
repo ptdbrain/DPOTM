@@ -32,12 +32,14 @@ class DatasetHandler(Dataset):
 
         if self.contextual_embed is None:
             return {
-                'data': self.data[idx]
+                'data': self.data[idx],
+                'doc_id': idx,
             }
 
         return {
             'data': self.data[idx],
-            'contextual_embed': self.contextual_embed[idx]
+            'contextual_embed': self.contextual_embed[idx],
+            'doc_id': idx,
         }
 
 
