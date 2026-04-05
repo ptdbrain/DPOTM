@@ -1,0 +1,40 @@
+.env
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# data / artifacts
+datasets/
+results/
+result/
+reuslt/
+docs/
+doc/
+tests/
+test/
+chart/
+LISA/
+BERT/TMCc/
+CAST/
+TopicGPT/topicGPT/
+wandb/
+*.pth
+*.npz
+*.npy
+*.pt
+*.ckpt
+
+# caches
+.cache/
+.pytest_cache/
+*.log
+.tmp.driveupload/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
